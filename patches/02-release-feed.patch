@@ -1,17 +1,46 @@
-diff --git a/Tests/UpdatesTests.swift b/Tests/UpdatesTests.swift
-index 6647bc9f..b2166756 100644
---- a/Tests/UpdatesTests.swift
-+++ b/Tests/UpdatesTests.swift
-@@ -18,6 +18,7 @@ struct UpdatesTests {
+diff --git a/Tests/TinycastTests/Updates/UpdatesTests.swift b/Tests/TinycastTests/Updates/UpdatesTests.swift
+index 3819e185..7558df49 100644
+--- a/Tests/TinycastTests/Updates/UpdatesTests.swift
++++ b/Tests/TinycastTests/Updates/UpdatesTests.swift
+@@ -6,6 +6,10 @@ import Testing
+ @testable import Tinycast
+ 
+ struct UpdatesTests {
++    @Test func updatesComeFromTheFork() {
++        #expect(ReleaseFeed.repository == "shelken/tinycast")
++    }
++
+     @Test(arguments: [
+         ("0.2.1", "0.2.1", false), ("v0.2.1", "0.2.1", false),
+         (" 0.2.1 ", "0.2.1", false), ("0.2.0-beta.42", "0.2.0-beta.42", true),
+@@ -64,8 +68,8 @@ struct UpdatesTests {
      }
  
-     static func main() {
-+        expect(ReleaseFeed.repository == "shelken/tinycast", "updates come from the fork")
-         parsesVersions()
-         ordersVersions()
-         roundTripsVersionsThroughJSON()
+     @Test(arguments: [
+-        (String?.some("com.abueammar.tinycast"), ReleaseChannel.stable, true),
+-        ("com.abueammar.tinycast.beta", .beta, true),
++        (String?.some("com.tinycast.app"), ReleaseChannel.stable, true),
++        ("com.tinycast.app.beta", .beta, true),
+         ("com.abueammar.tinycast.dev", .development, false),
+         (String?.none, .development, false)
+     ])
+diff --git a/Tinycast/Features/Updates/Model/ReleaseChannel.swift b/Tinycast/Features/Updates/Model/ReleaseChannel.swift
+index fb06c317..33309939 100644
+--- a/Tinycast/Features/Updates/Model/ReleaseChannel.swift
++++ b/Tinycast/Features/Updates/Model/ReleaseChannel.swift
+@@ -9,8 +9,8 @@ enum ReleaseChannel: Sendable {
+ 
+     init(bundleID: String?) {
+         switch bundleID {
+-        case "com.abueammar.tinycast": self = .stable
+-        case "com.abueammar.tinycast.beta": self = .beta
++        case "com.tinycast.app": self = .stable
++        case "com.tinycast.app.beta": self = .beta
+         default: self = .development
+         }
+     }
 diff --git a/Tinycast/Features/Updates/Model/ReleaseFeed.swift b/Tinycast/Features/Updates/Model/ReleaseFeed.swift
-index d5c966bc..0bb9116f 100644
+index d80800b9..0f373b23 100644
 --- a/Tinycast/Features/Updates/Model/ReleaseFeed.swift
 +++ b/Tinycast/Features/Updates/Model/ReleaseFeed.swift
 @@ -11,7 +11,7 @@ struct AvailableRelease: Codable, Hashable, Sendable {

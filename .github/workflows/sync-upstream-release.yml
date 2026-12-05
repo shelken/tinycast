@@ -174,8 +174,11 @@ jobs:
         working-directory: ${{ runner.temp }}/build
         run: |
           echo "test" > "$RUNNER_TEMP/failed_stage"
-          ./Scripts/run-tests.sh ScopesTests
-          ./Scripts/run-tests.sh UpdatesTests
+          xcodebuild test -project Tinycast.xcodeproj -scheme Tinycast \
+            -destination "platform=macOS,arch=$(uname -m)" \
+            -derivedDataPath "$RUNNER_TEMP/TestDerivedData" -quiet CODE_SIGNING_ALLOWED=NO \
+            -only-testing:TinycastTests/ScopesTests \
+            -only-testing:TinycastTests/UpdatesTests
 
       - name: Lint
         if: steps.plan.outputs.skip != 'true'
@@ -241,7 +244,7 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Tinycast Self-Signed" \
             OTHER_CODE_SIGN_FLAGS="--timestamp=none" \
-            PRODUCT_NAME="Tinycast" PRODUCT_BUNDLE_IDENTIFIER="com.tinycast.app" \
+            PRODUCT_NAME="Tinycast" TINYCAST_BUNDLE_IDENTIFIER="com.tinycast.app" \
             MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             build
 
