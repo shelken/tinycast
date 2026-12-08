@@ -52,6 +52,9 @@ worktree at that tag, applies every patch in `patches/`, runs the gates, then bu
 - The release tag points at the `main` revision whose `patches/` built it, not at upstream history.
   Release notes name both commits: the upstream one and that `main` revision.
 - A failed run opens an issue named `[upstream-sync] <tag> failed`, and a green run closes it.
+- A run that never gets a runner — GitHub cancels it after 15 minutes with no step started — is rerun by
+  [`retry-unacquired-runner.yml`](.github/workflows/retry-unacquired-runner.yml), twice at most. That
+  failure is hosted capacity, not the patches, so it retries instead of reporting.
 
 ## Patches
 
