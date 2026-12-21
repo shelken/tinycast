@@ -50,5 +50,5 @@ index d80800b9..0f373b23 100644
 -    static let repository = "abue-ammar/tinycast"
 +    static let repository = "shelken/tinycast"
  
-     /// The only artifact with an x86_64 slice, so the only one an Intel Mac can install.
-     private static let universalMarker = "-Universal-"
+     /// The newest release this channel accepts, ignoring drafts and anything without a usable zip.
+     static func newest(from data: Data, channel: ReleaseChannel) -> AvailableRelease? {

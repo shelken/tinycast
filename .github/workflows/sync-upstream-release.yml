@@ -23,11 +23,16 @@ permissions:
 
 jobs:
   sync:
-    runs-on: xcode-27
+    runs-on: sakamoto-macos
     steps:
       - name: Select Xcode 27
         run: |
           XCODE_PATH="$(find -E /Applications -maxdepth 1 -type d -regex '.*/Xcode_27(\.[0-9]+)*\.app' | sort -V | tail -n1)"
+          if [ -z "$XCODE_PATH" ] && [ -d /Applications/Xcode.app ]; then
+            if DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version | grep -q '^Xcode 27\.'; then
+              XCODE_PATH="/Applications/Xcode.app"
+            fi
+          fi
           if [ -z "$XCODE_PATH" ]; then
             echo "::error::No released Xcode 27.x found on this runner. Installed Xcodes:"
             ls /Applications | grep -i xcode || true
