@@ -160,6 +160,7 @@ jobs:
 
           BUILD_DIR="$RUNNER_TEMP/build"
           rm -rf "$BUILD_DIR"
+          git worktree prune
           git worktree add "$BUILD_DIR" "refs/remotes/upstream/tags/${TARGET_TAG}"
 
           echo "Applying downstream patches from patches/..."
