@@ -32,7 +32,7 @@ git log --oneline -5 vX.Y.Z -- <文件>      # 哪个提交改的
 
 1. 净室 worktree 检出上游 tag，别在工作分支上改：`git worktree add $TMPDIR/rebuild vX.Y.Z`
 2. 在 worktree 里手工实现 patch 的意图，上游新增的调用保留在外面，自己的逻辑挂在里层
-3. 补丁自带的测试一起改，测试文件同样会随上游漂移（如 `main()` 变 `throws` 会让补丁整体失配）
+3. 若补丁只含生产源码替换且 CI 用静态断言守门，不要往补丁里塞测试文件改动（上游整理测试目录会无谓触发同步失败）
 4. 重新生成：`git -C $TMPDIR/rebuild diff > patches/<name>.patch`。**不要手改 `.patch` 文本**，上下文行会算错
 5. 另起一个 worktree 复验多个补丁能共存：`git apply patches/*.patch`
 
@@ -57,6 +57,6 @@ gh workflow run sync-upstream-release.yml -R shelken/tinycast
 
 ## 新增下游补丁
 
-同一套纪律。补丁必须带测试：上游不收的改动，测试是唯一守门人
+同一套纪律。优先在 `sync-upstream-release.yml` 里用轻量静态断言或离线校验守门，仅在补丁含复杂逻辑且 CI 实际运行对应测试时才附带测试改动
 
 **被拒收的改动要按其评审要求组织代码**。补丁 `01-support-soft-link.patch` 曾作为上游 PR #458 提交，maintainer 以性能退化拒收；但在 `v0.11.19` 中，上游通过 PR #1482 正式原生实现了目录与应用符号链接支持，该补丁已相应退役。对于未来新的下游补丁，若上游已支持或重新接纳，应及时删除补丁，避免维护沉淀债务。

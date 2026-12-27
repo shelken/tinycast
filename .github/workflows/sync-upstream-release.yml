@@ -16,14 +16,13 @@ concurrency:
   group: sync-upstream-release
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  issues: write
-  actions: write
+permissions: {}
 
 jobs:
   plan:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
       target_tag: ${{ steps.plan.outputs.target_tag }}
@@ -99,9 +98,11 @@ jobs:
 
           VERSION="${TARGET_TAG#v}"
           echo "Target tag: ${TARGET_TAG} (version: ${VERSION}, prerelease: ${IS_PRERELEASE})"
-          echo "target_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "target_tag=${TARGET_TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
 
           # Idempotency check: does fork release already exist with complete assets?
           if gh release view "$TARGET_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -119,42 +120,27 @@ jobs:
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: Handle plan failure
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag || github.event.inputs.upstream_tag || 'unknown' }}
-        run: |
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          ISSUE_TITLE="[upstream-sync] ${TARGET_TAG} failed"
-          BODY="$(printf '## Upstream Sync Failure: `%s`\n\n- **Failed Stage:** `resolve_target`\n- **Upstream Release:** https://github.com/abue-ammar/tinycast/releases/tag/%s\n- **Actions Run URL:** %s\n' \
-            "$TARGET_TAG" "$TARGET_TAG" "$RUN_URL")"
-
-          EXISTING_ISSUE="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
-          if [ -n "$EXISTING_ISSUE" ]; then
-            gh issue comment "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$BODY"
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
-          fi
-
   build:
     needs: plan
     if: needs.plan.outputs.skip != 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    outputs:
+      upstream_sha: ${{ steps.patch.outputs.upstream_sha }}
     steps:
-      - name: Checkout fork main
+      - name: Checkout fork commit
         uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
-          token: ${{ github.token }}
 
       - name: Fetch upstream tag and apply patch pipeline in workspace worktree
         id: patch
         env:
           TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
         run: |
-          echo "fetch_and_patch" > "$RUNNER_TEMP/failed_stage"
+          set -euo pipefail
 
           git remote add upstream https://github.com/abue-ammar/tinycast.git 2>/dev/null || true
           git fetch upstream "refs/tags/${TARGET_TAG}:refs/remotes/upstream/tags/${TARGET_TAG}" --no-tags
@@ -180,19 +166,20 @@ jobs:
             echo "Successfully applied $pname"
           done
 
+          grep -Fq 'static let repository = "shelken/tinycast"' Tinycast/Features/Updates/Model/ReleaseFeed.swift
+          grep -Fq 'case "com.tinycast.app": self = .stable' Tinycast/Features/Updates/Model/ReleaseChannel.swift
+
       - name: Model purity check
         working-directory: src
         run: |
-          echo "purity_check" > "$RUNNER_TEMP/failed_stage"
           PURITY_VIOLATIONS="$(grep -rln 'import AppKit\|import SwiftUI\|import Cocoa' Tinycast/Features/*/Model/ 2>/dev/null || true)"
           if [ -n "$PURITY_VIOLATIONS" ]; then
             echo "::error::Model purity check failed. Violations:"
             echo "$PURITY_VIOLATIONS"
             exit 1
           fi
-          echo "release_build" > "$RUNNER_TEMP/failed_stage"
 
-      - name: Build Release app
+      - name: Build unsigned Release app
         id: build_app
         uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
         with:
@@ -209,16 +196,90 @@ jobs:
               CURRENT_PROJECT_VERSION=${{ github.run_number }} \
               build
 
+      - name: Archive unsigned app bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          tar -cf "$RUNNER_TEMP/unsigned/Tinycast-unsigned.tar" \
+            -C "$GITHUB_WORKSPACE/dd/Build/Products/Release" Tinycast.app
+          ls -lh "$RUNNER_TEMP/unsigned/Tinycast-unsigned.tar"
+
+      - name: Upload unsigned app bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-app-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/unsigned/Tinycast-unsigned.tar
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.build_app.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.build_app.outputs.cleanup }}
+        run: bash "$CLEANUP"
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      actions: write
+    steps:
       - name: Validate signing secrets
         env:
           P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
         run: |
-          echo "package_and_sign" > "$RUNNER_TEMP/failed_stage"
           if [ -z "${P12_BASE64}" ] || [ -z "${P12_PASSWORD}" ]; then
             echo "::error::SIGNING_P12_BASE64 or SIGNING_P12_PASSWORD secret is missing."
             exit 1
           fi
+
+      - name: Checkout fork commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Prepare clean patched upstream source
+        id: source
+        env:
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/abue-ammar/tinycast.git 2>/dev/null || true
+          git fetch upstream "refs/tags/${TARGET_TAG}:refs/remotes/upstream/tags/${TARGET_TAG}" --no-tags
+
+          UPSTREAM_SHA="$(git rev-parse "refs/remotes/upstream/tags/${TARGET_TAG}^{commit}")"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          SRC_DIR="$GITHUB_WORKSPACE/src"
+          rm -rf "$SRC_DIR"
+          git worktree prune
+          git worktree add --detach "$SRC_DIR" "refs/remotes/upstream/tags/${TARGET_TAG}"
+
+          cd "$SRC_DIR"
+          for p in "$GITHUB_WORKSPACE/patches/"*.patch; do
+            git apply "$p"
+          done
+
+      - name: Download unsigned app bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: unsigned-app-${{ needs.plan.outputs.version }}
+          path: ${{ runner.temp }}/unsigned
+
+      - name: Extract unsigned app bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/unsigned-app"
+          tar --no-same-owner -xf "$RUNNER_TEMP/unsigned/Tinycast-unsigned.tar" \
+            -C "$GITHUB_WORKSPACE/unsigned-app"
+          test -d "$GITHUB_WORKSPACE/unsigned-app/Tinycast.app"
 
       - name: Setup signing and packaging tools
         uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
@@ -232,7 +293,7 @@ jobs:
           app-name: Tinycast
           bundle-id: com.tinycast.app
           version: ${{ needs.plan.outputs.version }}
-          app-bundle: dd/Build/Products/Release/Tinycast.app
+          app-bundle: unsigned-app/Tinycast.app
           codesign-identity: "Tinycast Self-Signed"
           p12-base64: ${{ secrets.SIGNING_P12_BASE64 }}
           p12-password: ${{ secrets.SIGNING_P12_PASSWORD }}
@@ -267,7 +328,6 @@ jobs:
           RAW_DMG: ${{ steps.package_app.outputs.dmg-arm64-path || steps.package_app.outputs.dmg-paths }}
         run: |
           set -euo pipefail
-          echo "finalize_assets" > "$RUNNER_TEMP/failed_stage"
 
           ZIP_SRC="$(printf '%s\n' "$RAW_ZIP" | head -n1)"
           DMG_SRC="$(printf '%s\n' "$RAW_DMG" | head -n1)"
@@ -301,8 +361,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
         run: |
-          echo "create_tag" > "$RUNNER_TEMP/failed_stage"
-
           # The tag names the revision whose patches/ built this release; upstream history is never pushed.
           PATCH_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
           echo "patch_sha=${PATCH_SHA}" >> "$GITHUB_OUTPUT"
@@ -321,10 +379,9 @@ jobs:
           TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
           VERSION: ${{ needs.plan.outputs.version }}
           IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
-          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.upstream_sha }}
           PATCH_SHA: ${{ steps.tag.outputs.patch_sha }}
         run: |
-          echo "compose_notes" > "$RUNNER_TEMP/failed_stage"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           UPSTREAM_BODY="$(gh api "repos/abue-ammar/tinycast/releases/tags/${TARGET_TAG}" --jq '.body // ""' 2>/dev/null || true)"
           SUMMARY="$(printf '%s\n' "$UPSTREAM_BODY" | sed -e '/<!-- tinycast:install -->/,$d' | sed -e 's/[[:space:]]*$//')"
@@ -359,8 +416,6 @@ jobs:
           IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
           NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
         run: |
-          echo "publish_release" > "$RUNNER_TEMP/failed_stage"
-
           PRERELEASE_FLAG=""
           if [ "$IS_PRERELEASE" = "true" ]; then
             PRERELEASE_FLAG="--prerelease"
@@ -429,22 +484,38 @@ jobs:
             echo "No pending upstream releases in backlog."
           fi
 
-      - name: Handle failure
-        if: failure()
+  report-failure:
+    needs: [plan, build, release]
+    if: always() && (needs.plan.result == 'failure' || needs.build.result == 'failure' || needs.release.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report sync failure
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_TAG: ${{ needs.plan.outputs.target_tag || github.event.inputs.upstream_tag || 'unknown' }}
-          UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha || 'unknown' }}
+          UPSTREAM_SHA: ${{ needs.build.outputs.upstream_sha || 'unknown' }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
         run: |
-          FAILED_STAGE="$(cat "$RUNNER_TEMP/failed_stage" 2>/dev/null || echo "unknown")"
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          FAILED_JOB="unknown"
+          if [ "$PLAN_RESULT" = "failure" ]; then
+            FAILED_JOB="plan"
+          elif [ "$BUILD_RESULT" = "failure" ]; then
+            FAILED_JOB="build"
+          elif [ "$RELEASE_RESULT" = "failure" ]; then
+            FAILED_JOB="release"
+          fi
 
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           ISSUE_TITLE="[upstream-sync] ${TARGET_TAG} failed"
 
-          BODY="$(printf '## Upstream Sync Failure: `%s`\n\n- **Failed Stage:** `%s`\n- **Upstream Release:** https://github.com/abue-ammar/tinycast/releases/tag/%s\n- **Upstream SHA:** `%s`\n- **Actions Run URL:** %s\n' \
-            "$TARGET_TAG" "$FAILED_STAGE" "$TARGET_TAG" "$UPSTREAM_SHA" "$RUN_URL")"
+          BODY="$(printf '## Upstream Sync Failure: `%s`\n\n- **Failed Job:** `%s`\n- **Upstream Release:** https://github.com/abue-ammar/tinycast/releases/tag/%s\n- **Upstream SHA:** `%s`\n- **Actions Run URL:** %s\n' \
+            "$TARGET_TAG" "$FAILED_JOB" "$TARGET_TAG" "$UPSTREAM_SHA" "$RUN_URL")"
 
-          BODY="$(printf '%s\n\n### Remediation:\n1. Check why the patch failed to apply or why the build failed.\n2. In local repo: `git fetch upstream --tags && git checkout %s && git apply patches/*.patch` to reproduce.\n3. Update patch in `patches/` if upstream code changed.\n4. Commit to fork `main`.\n5. Re-run this workflow.\n' "$BODY" "$UPSTREAM_SHA")"
+          BODY="$(printf '%s\n\n### Remediation:\n1. Check why the patch failed to apply or why the job failed.\n2. In local repo: `git fetch upstream --tags && git checkout %s && git apply patches/*.patch` to reproduce.\n3. Update patch in `patches/` if upstream code changed.\n4. Commit to fork `main`.\n5. Re-run this workflow.\n' "$BODY" "$UPSTREAM_SHA")"
 
           EXISTING_ISSUE="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
 
@@ -455,9 +526,3 @@ jobs:
             echo "Creating new issue '${ISSUE_TITLE}'..."
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
           fi
-
-      - name: Unmount iDroid workspace
-        if: always() && steps.build_app.outputs.cleanup != ''
-        env:
-          CLEANUP: ${{ steps.build_app.outputs.cleanup }}
-        run: bash "$CLEANUP"
