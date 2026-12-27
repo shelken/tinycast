@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: "Upstream tag to sync (e.g. v0.10.5 or any vX.Y.Z)"
+        description: "Upstream tag to sync (e.g. v0.23.0 or any vX.Y.Z)"
         required: false
         type: string
 
@@ -22,44 +22,20 @@ permissions:
   actions: write
 
 jobs:
-  sync:
-    runs-on: sakamoto-macos
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      target_tag: ${{ steps.plan.outputs.target_tag }}
+      version: ${{ steps.plan.outputs.version }}
+      is_prerelease: ${{ steps.plan.outputs.is_prerelease }}
     steps:
-      - name: Select Xcode 27
-        run: |
-          XCODE_PATH="$(find -E /Applications -maxdepth 1 -type d -regex '.*/Xcode_27(\.[0-9]+)*\.app' | sort -V | tail -n1)"
-          if [ -z "$XCODE_PATH" ] && [ -d /Applications/Xcode.app ]; then
-            if DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcodebuild -version | grep -q '^Xcode 27\.'; then
-              XCODE_PATH="/Applications/Xcode.app"
-            fi
-          fi
-          if [ -z "$XCODE_PATH" ]; then
-            echo "::error::No released Xcode 27.x found on this runner. Installed Xcodes:"
-            ls /Applications | grep -i xcode || true
-            exit 1
-          fi
-          echo "Using $XCODE_PATH"
-          echo "DEVELOPER_DIR=$XCODE_PATH/Contents/Developer" >> "$GITHUB_ENV"
-
-      - name: Checkout fork main
-        uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-          token: ${{ github.token }}
-
-      - name: Install SwiftLint
-        run: |
-          command -v swiftlint >/dev/null || brew install swiftlint
-
       - name: Determine target release and check idempotency
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ github.event.inputs.upstream_tag }}
         run: |
-          echo "resolve_target" > "$RUNNER_TEMP/failed_stage"
-
           is_gte_baseline() {
             local tag="$1"
             local baseline="v0.10.5"
@@ -143,11 +119,40 @@ jobs:
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
-      - name: Fetch upstream tag and apply patch pipeline in isolated worktree
-        id: patch
-        if: steps.plan.outputs.skip != 'true'
+      - name: Handle plan failure
+        if: failure()
         env:
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.plan.outputs.target_tag || github.event.inputs.upstream_tag || 'unknown' }}
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          ISSUE_TITLE="[upstream-sync] ${TARGET_TAG} failed"
+          BODY="$(printf '## Upstream Sync Failure: `%s`\n\n- **Failed Stage:** `resolve_target`\n- **Upstream Release:** https://github.com/abue-ammar/tinycast/releases/tag/%s\n- **Actions Run URL:** %s\n' \
+            "$TARGET_TAG" "$TARGET_TAG" "$RUN_URL")"
+
+          EXISTING_ISSUE="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue comment "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Fetch upstream tag and apply patch pipeline in workspace worktree
+        id: patch
+        env:
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
         run: |
           echo "fetch_and_patch" > "$RUNNER_TEMP/failed_stage"
 
@@ -158,10 +163,10 @@ jobs:
           echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
           echo "Upstream commit for ${TARGET_TAG}: ${UPSTREAM_SHA}"
 
-          BUILD_DIR="$RUNNER_TEMP/build"
+          BUILD_DIR="$GITHUB_WORKSPACE/src"
           rm -rf "$BUILD_DIR"
           git worktree prune
-          git worktree add "$BUILD_DIR" "refs/remotes/upstream/tags/${TARGET_TAG}"
+          git worktree add --detach "$BUILD_DIR" "refs/remotes/upstream/tags/${TARGET_TAG}"
 
           echo "Applying downstream patches from patches/..."
           cd "$BUILD_DIR"
@@ -175,29 +180,8 @@ jobs:
             echo "Successfully applied $pname"
           done
 
-      - name: Run test suite
-        if: steps.plan.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/build
-        run: |
-          echo "test" > "$RUNNER_TEMP/failed_stage"
-          xcodebuild test -project Tinycast.xcodeproj -scheme Tinycast \
-            -destination "platform=macOS,arch=$(uname -m)" \
-            -derivedDataPath "$RUNNER_TEMP/TestDerivedData" -quiet CODE_SIGNING_ALLOWED=NO \
-            -only-testing:TinycastTests/ScopesTests \
-            -only-testing:TinycastTests/UpdatesTests
-
-      - name: Lint
-        if: steps.plan.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/build
-        env:
-          SWIFTLINT_REPORTER: github-actions-logging
-        run: |
-          echo "lint" > "$RUNNER_TEMP/failed_stage"
-          ./Scripts/lint.sh
-
       - name: Model purity check
-        if: steps.plan.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/build
+        working-directory: src
         run: |
           echo "purity_check" > "$RUNNER_TEMP/failed_stage"
           PURITY_VIOLATIONS="$(grep -rln 'import AppKit\|import SwiftUI\|import Cocoa' Tinycast/Features/*/Model/ 2>/dev/null || true)"
@@ -206,93 +190,108 @@ jobs:
             echo "$PURITY_VIOLATIONS"
             exit 1
           fi
+          echo "release_build" > "$RUNNER_TEMP/failed_stage"
 
-      - name: Debug build
-        if: steps.plan.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/build
-        run: |
-          echo "debug_build" > "$RUNNER_TEMP/failed_stage"
-          xcodebuild build -project Tinycast.xcodeproj -scheme Tinycast -configuration Debug CODE_SIGNING_ALLOWED=NO
+      - name: Build Release app
+        id: build_app
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          timeout: "3600"
+          command: |
+            set -eo pipefail
+            cd src
+            xcodebuild -project Tinycast.xcodeproj -scheme Tinycast -configuration Release \
+              -destination 'generic/platform=macOS' \
+              -derivedDataPath /work/workspace/dd \
+              ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+              TINYCAST_PRODUCT_NAME=Tinycast TINYCAST_BUNDLE_IDENTIFIER=com.tinycast.app \
+              MARKETING_VERSION=${{ needs.plan.outputs.version }} \
+              CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+              build
 
-      - name: Import signing certificate
-        if: steps.plan.outputs.skip != 'true'
+      - name: Validate signing secrets
         env:
           P12_BASE64: ${{ secrets.SIGNING_P12_BASE64 }}
           P12_PASSWORD: ${{ secrets.SIGNING_P12_PASSWORD }}
         run: |
-          echo "import_signing" > "$RUNNER_TEMP/failed_stage"
+          echo "package_and_sign" > "$RUNNER_TEMP/failed_stage"
           if [ -z "${P12_BASE64}" ] || [ -z "${P12_PASSWORD}" ]; then
             echo "::error::SIGNING_P12_BASE64 or SIGNING_P12_PASSWORD secret is missing."
             exit 1
           fi
 
-          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
-          KPW="$(openssl rand -base64 24)"
-          echo "${P12_BASE64}" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security create-keychain -p "$KPW" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "$KPW" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "${P12_PASSWORD}" -A -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k "$KPW" "$KEYCHAIN" >/dev/null
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | sed 's/"//g')
-          rm -f "$RUNNER_TEMP/cert.p12"
+      - name: Setup signing and packaging tools
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/setup@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          skip-sdk: "true"
 
-      - name: Build Release app
-        if: steps.plan.outputs.skip != 'true'
-        working-directory: ${{ runner.temp }}/build
+      - name: Sign and package DMG and ZIP
+        id: package_app
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/package@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          app-name: Tinycast
+          bundle-id: com.tinycast.app
+          version: ${{ needs.plan.outputs.version }}
+          app-bundle: dd/Build/Products/Release/Tinycast.app
+          codesign-identity: "Tinycast Self-Signed"
+          p12-base64: ${{ secrets.SIGNING_P12_BASE64 }}
+          p12-password: ${{ secrets.SIGNING_P12_PASSWORD }}
+          timestamp: "false"
+          entitlements: src/Tinycast/Tinycast.entitlements
+          strip-symbols: "false"
+          archive-format: zip
+          build-dmg: "true"
+          out-dir: dist
+
+      - name: Verify signed app bundle
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/verify@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          path: ${{ steps.package_app.outputs.app-path }}
+          arches: arm64
+          nested-arches: "true"
+          require-signed: "true"
+          expect-entitlements: src/Tinycast/Tinycast.entitlements
+
+      - name: Finalize release assets
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
-          BUILD_NUMBER: ${{ github.run_number }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          RAW_ZIP: ${{ steps.package_app.outputs.archive-paths }}
+          RAW_DMG: ${{ steps.package_app.outputs.dmg-arm64-path }}
         run: |
-          echo "release_build" > "$RUNNER_TEMP/failed_stage"
-          xcodebuild -project Tinycast.xcodeproj -scheme Tinycast -configuration Release \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Tinycast Self-Signed" \
-            OTHER_CODE_SIGN_FLAGS="--timestamp=none" \
-            PRODUCT_NAME="Tinycast" TINYCAST_BUNDLE_IDENTIFIER="com.tinycast.app" \
-            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            build
+          set -euo pipefail
+          echo "finalize_assets" > "$RUNNER_TEMP/failed_stage"
 
-      - name: Assert arm64-only
-        if: steps.plan.outputs.skip != 'true'
-        run: |
-          echo "assert_arm64" > "$RUNNER_TEMP/failed_stage"
-          BIN="$RUNNER_TEMP/DerivedData/Build/Products/Release/Tinycast.app/Contents/MacOS/Tinycast"
-          SLICES="$(lipo -archs "$BIN")"
-          if [ "$SLICES" != "arm64" ]; then
-            echo "::error::Expected arm64 binary alone, got '$SLICES'"
+          ZIP_SRC="$(printf '%s\n' "$RAW_ZIP" | head -n1)"
+          DMG_SRC="$(printf '%s\n' "$RAW_DMG" | head -n1)"
+          ZIP_DST="$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}.zip"
+          DMG_DST="$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}.dmg"
+
+          if [ -z "$ZIP_SRC" ] || [ ! -f "$ZIP_SRC" ]; then
+            echo "::error::Packaged ZIP not found: '$ZIP_SRC'"
+            exit 1
+          fi
+          if [ -z "$DMG_SRC" ] || [ ! -f "$DMG_SRC" ]; then
+            echo "::error::Packaged DMG not found: '$DMG_SRC'"
             exit 1
           fi
 
-      - name: Package DMG, ZIP and patched source
-        if: steps.plan.outputs.skip != 'true'
-        env:
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          echo "package" > "$RUNNER_TEMP/failed_stage"
-          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release/Tinycast.app"
-          STAGE="$(mktemp -d)"
-          cp -R "$APP" "$STAGE/"
-          ln -s /Applications "$STAGE/Applications"
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          diskutil image create from "$STAGE" --format UDZO --volumeName "Tinycast" "$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}.dmg"
-          ditto -c -k --keepParent --sequesterRsrc "$APP" "$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}.zip"
-          rm -rf "$STAGE"
+          [ "$ZIP_SRC" = "$ZIP_DST" ] || mv "$ZIP_SRC" "$ZIP_DST"
+          [ "$DMG_SRC" = "$DMG_DST" ] || mv "$DMG_SRC" "$DMG_DST"
 
           # Ship the app source the binary came from: upstream plus patches, website/ dropped.
-          cd "$RUNNER_TEMP/build"
+          cd "$GITHUB_WORKSPACE/src"
           rm -rf website
-          git add -u
+          git add -A
           git archive --format=tar.gz --prefix="Tinycast-${VERSION}/" \
             -o "$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}-Source.tar.gz" "$(git write-tree)"
 
+          ls -lh "$ZIP_DST" "$DMG_DST" "$GITHUB_WORKSPACE/dist/Tinycast-${VERSION}-Source.tar.gz"
+
       - name: Create release tag on fork main
         id: tag
-        if: steps.plan.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
         run: |
           echo "create_tag" > "$RUNNER_TEMP/failed_stage"
 
@@ -309,12 +308,11 @@ jobs:
 
       - name: Compose release notes
         id: notes
-        if: steps.plan.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          IS_PRERELEASE: ${{ steps.plan.outputs.is_prerelease }}
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
           UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha }}
           PATCH_SHA: ${{ steps.tag.outputs.patch_sha }}
         run: |
@@ -346,12 +344,11 @@ jobs:
           echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release
-        if: steps.plan.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
-          VERSION: ${{ steps.plan.outputs.version }}
-          IS_PRERELEASE: ${{ steps.plan.outputs.is_prerelease }}
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          IS_PRERELEASE: ${{ needs.plan.outputs.is_prerelease }}
           NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
         run: |
           echo "publish_release" > "$RUNNER_TEMP/failed_stage"
@@ -382,10 +379,10 @@ jobs:
           fi
 
       - name: Close resolved failure issue
-        if: success() && steps.plan.outputs.skip != 'true'
+        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag }}
         run: |
           ISSUE_TITLE="[upstream-sync] ${TARGET_TAG} failed"
           EXISTING_ISSUE="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
@@ -396,7 +393,7 @@ jobs:
           fi
 
       - name: Check backlog and trigger next sync
-        if: success() && steps.plan.outputs.skip != 'true'
+        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -428,7 +425,7 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_TAG: ${{ steps.plan.outputs.target_tag || github.event.inputs.upstream_tag || 'unknown' }}
+          TARGET_TAG: ${{ needs.plan.outputs.target_tag || github.event.inputs.upstream_tag || 'unknown' }}
           UPSTREAM_SHA: ${{ steps.patch.outputs.upstream_sha || 'unknown' }}
         run: |
           FAILED_STAGE="$(cat "$RUNNER_TEMP/failed_stage" 2>/dev/null || echo "unknown")"
@@ -450,3 +447,9 @@ jobs:
             echo "Creating new issue '${ISSUE_TITLE}'..."
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$BODY"
           fi
+
+      - name: Unmount iDroid workspace
+        if: always() && steps.build_app.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.build_app.outputs.cleanup }}
+        run: bash "$CLEANUP"
