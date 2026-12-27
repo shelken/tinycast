@@ -241,6 +241,7 @@ jobs:
           strip-symbols: "false"
           archive-format: zip
           build-dmg: "true"
+          dmg-out: dist/Tinycast-${{ needs.plan.outputs.version }}.dmg
           out-dir: dist
 
       - name: Verify signed app bundle
@@ -250,13 +251,20 @@ jobs:
           arches: arm64
           nested-arches: "true"
           require-signed: "true"
+
+      - name: Verify main executable entitlements
+        uses: owngoal-dev/xcodebuild-linux-action-arm64/actions/verify@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          path: ${{ steps.package_app.outputs.app-path }}/Contents/MacOS/Tinycast
+          arches: arm64
+          require-signed: "true"
           expect-entitlements: src/Tinycast/Tinycast.entitlements
 
       - name: Finalize release assets
         env:
           VERSION: ${{ needs.plan.outputs.version }}
           RAW_ZIP: ${{ steps.package_app.outputs.archive-paths }}
-          RAW_DMG: ${{ steps.package_app.outputs.dmg-arm64-path }}
+          RAW_DMG: ${{ steps.package_app.outputs.dmg-arm64-path || steps.package_app.outputs.dmg-paths }}
         run: |
           set -euo pipefail
           echo "finalize_assets" > "$RUNNER_TEMP/failed_stage"
